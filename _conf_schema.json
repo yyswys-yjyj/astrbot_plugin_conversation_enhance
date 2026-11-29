@@ -54,10 +54,10 @@
     "hint": "单条用户/AI 文本超过该字数会被截断。"
   },
   "show_delay_seconds": {
-    "description": "/show 中 user 与 assistant 之间的间隔（秒）",
+    "description": "/show 中 user 与 assistant、以及多条 assistant 消息之间的间隔（秒）",
     "type": "int",
     "default": 10,
-    "hint": "先发用户消息，等待该秒数后再发 AI 回复，避免两条撞在一起。"
+    "hint": "先发用户消息，等待该秒数后再发 AI 回复；一轮有多条 AI 消息时，每条之间也等待该秒数。"
   },
   "grep_scope": {
     "description": "/grep 的检索范围",
@@ -91,6 +91,36 @@
       "插件内置流水线（不调用工具）"
     ],
     "hint": "astrbot：截断历史后交给 AstrBot 官方流程生成，能调用工具、继承人格与模型配置；plugin：插件直接调用 llm_generate，不经过 Agent，无法调用工具，但不受 CmdMask 等插件的 call_llm 标记影响。"
+  },
+  "aicontinue_max": {
+    "description": "本轮最多允许扩展的条数",
+    "type": "int",
+    "default": 3,
+    "hint": "对应 /aicontinue；0 表示不限制。"
+  },
+  "clipboard_enabled": {
+    "description": "启用剪切板占位符替换",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后所有消息（含指令参数）里的占位符都会替换为当前用户的剪切板内容，然后继续原流程。"
+  },
+  "clipboard_prefix": {
+    "description": "剪切板占位符前缀",
+    "type": "string",
+    "default": "{{",
+    "hint": "占位符形如 前缀+PASTE|粘贴|P+后缀。前后缀可以设为同一个，但为避免歧义，强烈建议使用不同的前缀和后缀（例如 {{ 与 }}）。"
+  },
+  "clipboard_suffix": {
+    "description": "剪切板占位符后缀",
+    "type": "string",
+    "default": "}}",
+    "hint": "与 clipboard_prefix 一起决定占位符。前后缀相同（如两个 AA）也能工作，但建议前后缀不同，避免正文里误命中。"
+  },
+  "clipboard_max_chars": {
+    "description": "/clipboard get 展示的最大字数",
+    "type": "int",
+    "default": 2000,
+    "hint": "超出部分截断，避免触发平台单条消息长度限制。"
   },
   "prompt_preview_chars": {
     "description": "/showprompt 每条内容的预览字数",
@@ -463,6 +493,56 @@
     "description": "/aicomment 权限",
     "type": "object",
     "items": {
+      "allow_group": {
+        "description": "允许在群聊中使用",
+        "type": "bool",
+        "default": true
+      },
+      "mode": {
+        "description": "名单模式",
+        "type": "string",
+        "default": "off",
+        "options": ["off", "whitelist", "blacklist"],
+        "labels": ["不限制", "白名单", "黑名单"],
+        "hint": "同一指令只能选一种：off 不限制；whitelist 仅名单内可用；blacklist 名单内禁止。"
+      },
+      "rate_enabled": {
+        "description": "使用指令时间流动控制",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后按下面的窗口与次数限制该指令的使用频率；关闭则不限制。"
+      },
+      "rate_limit_minutes": {
+        "description": "时间窗口（分钟）",
+        "type": "int",
+        "default": 1,
+        "hint": "与「窗口内允许次数」组合为「每 N 分钟允许 M 次」。"
+      },
+      "rate_limit_count": {
+        "description": "窗口内允许的次数",
+        "type": "int",
+        "default": 5,
+        "hint": "同一用户/群在该窗口内最多可用这么多次。"
+      },
+      "ids": {
+        "description": "名单内的 ID",
+        "type": "list",
+        "items": {"type": "string"},
+        "default": [],
+        "hint": "可填发送者 ID、会话 UMO（如 default:FriendMessage:123）或群号，命中任一即算在名单内。"
+      }
+    }
+  },
+  "aicontinue_permission": {
+    "description": "AI 续写扩展（/aicontinue 系列与 /rewrite exai）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用 AI 续写扩展",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭。关闭时 /aicontinue 与 /rewrite exai 提示未开启，也不会改动对话历史。"
+      },
       "allow_group": {
         "description": "允许在群聊中使用",
         "type": "bool",

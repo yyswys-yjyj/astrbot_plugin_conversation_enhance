@@ -5,6 +5,43 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-11-29
+
+### Added
+
+- `/aicontinue`：让模型接着当前轮的上一条回复继续写，生成内容作为新的 assistant 消息
+  追加到本轮末尾，后续 `/show`、`/grep`、`/fork` 都会带上。
+- `/aicontinue list|pop|rewrite|cancel` 与 `/aicontinue_cancel`：按「栈」查看（复用
+  `page_size`、`max_chars`、`max_total_chars`）、弹出最新一条、原地重写、清空本轮扩展。
+- `/rewrite exai [-序号] "旧" "新"`：用子串替换修改指定的扩展消息，序号从 1 开始，
+  省略或写 0 表示最新一条。
+- `/clipboard`：剪切板，支持 `set|设置`、`get|获取`、`clear|清空`、`sed|替换`、
+  `cover|覆盖`、`add|追加`，按「会话 + 发送者」隔离，存于 `clipboard.json`。
+- 占位符替换：消息与任意指令参数里写 `前缀 + PASTE|粘贴|P + 后缀`（默认 `{{PASTE}}`），
+  发送前替换为剪切板内容；只改写文本、不中断事件。
+- `/rewrite u -add 内容`：在最后一条用户消息末尾追加文本后重新生成。
+- 配置项 `aicontinue_max`（默认 3，0 不限制）、`aicontinue_permission`（默认关闭）、
+  `clipboard_enabled`（默认开启）、`clipboard_prefix` / `clipboard_suffix`（默认 `{{` / `}}`）、
+  `clipboard_max_chars`（默认 2000）。
+- `/clipboard` 帮助菜单末尾回显当前生效的占位符前后缀。
+
+### Changed
+
+- `/rewrite` 重发改为追加版本：每次重发都新增一版，保留原版与之前每次重新生成的结果，
+  生成失败时回滚；`/rewrite get|set|view` 可查看与切换。
+- `/rewrite u|a 旧 新` 在无引号时按「第一个词为旧文本、其余为新文本」解析，
+  中文短语可直接书写，不必加引号。
+- 扩展与重写版本协同：每个重写版本有自己的扩展栈，`/rewrite set n` 切到哪一版就恢复
+  那一版的扩展；新版本从空扩展开始，`/fork` 会一并复制前 N 轮的扩展记录。
+- 扩展按「对话 ID + 轮次号」记录，并用用户消息摘要兜底：历史轮次被删导致编号平移时仍能找回。
+- `/show` 一轮内多条 AI 消息之间也按 `show_delay_seconds` 等待，避免连发刷屏。
+
+### Fixed
+
+- 剪切板内容、剪切板指令参数与 `/rewrite` 参数会剥离平台或其它插件注入的
+  `[MSG_ID:...]` 标记；命中占位符改写消息时，替换结果与消息链中的标记一并清理。
+- `/rewrite` 重发不再覆盖原版本记录（旧实现会改动上一版内容，导致 `/rewrite view` 结果错乱）。
+
 ## [1.3.0] - 2026-11-21
 
 ### Added

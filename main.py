@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import functools
+import hashlib
 import json
 import re
 import shlex
@@ -35,11 +36,13 @@ from astrbot.core.agent.message import (
     TextPart,
     UserMessageSegment,
 )
+from astrbot.core.star.filter.event_message_type import EventMessageType
 
 from .rounds import (
     Round,
     build_rounds,
     display_text,
+    extract_texts,
     inline,
     load_history,
     round_matches,
@@ -60,6 +63,34 @@ USAGE_AICOMMENT = (
 AICOMMENT_SYSTEM_PROMPT = (
     "你在阅读一段用户与 AI 的对话记录。请严格按照用户的要求复述或评论这段对话，"
     "只输出结果本身，不要复述要求，也不要提及这些指令。"
+)
+
+USAGE_AICONTINUE = (
+    "用法：\n"
+    "/aicontinue 让 AI 接着上一条回复继续输出\n"
+    "/aicontinue pop|弹出 删除本轮最新的一条扩展\n"
+    '/aicontinue list|列出 [页码] 查看本轮的扩展（每页 3 条）\n'
+    "/aicontinue rewrite|重写 重新生成最新一条扩展\n"
+    "/aicontinue_cancel 取消本轮的全部扩展\n"
+    '/rewrite exai|e [-序号] "旧文本" "新文本" 修改某一条扩展'
+)
+
+#: 生成扩展时追加给模型的指令（只参与本次生成，不写入历史）。
+AICONTINUE_INSTRUCTION = (
+    "请接着你上一条回复继续写下去：补充细节、推进内容或把没说完的部分说完。"
+    "不要重复已经说过的内容，不要重新开场，不要解释这条要求，直接输出续写正文。"
+)
+
+USAGE_CLIPBOARD = (
+    "用法：\n"
+    "/clipboard set 内容 写入剪切板（内容含空格可直接写，或用引号包裹）\n"
+    '/clipboard sed|替换 "旧" "新" 替换剪切板里的文本（语法同 /rewrite）\n'
+    '/clipboard cover|覆盖 "新内容" 完整覆盖剪切板\n'
+    '/clipboard add|追加 "追加内容" 在剪切板末尾追加\n'
+    "/clipboard get 查看剪切板\n"
+    "/clipboard clear 清空剪切板\n"
+    "在消息或指令参数里写 前缀+PASTE|粘贴|P+后缀 即可插入剪切板内容\n"
+    "当前占位符：{placeholder}"
 )
 
 SUBJECT_ALIASES = {
@@ -337,47 +368,10 @@ def _cosine(left: list[float], right: list[float]) -> float:
     return dot / (norm_left * norm_right)
 
 
-def _parse_rewrite_args(
-    raw: str,
-) -> Tuple[Optional[str], Any, Any, Optional[str]]:
-    """解析 /rewrite 参数，返回 (动作, 参数1, 参数2, 错误)。
-
-    动作：resend / user / ai / get / set / view。
-    """
-    raw = _MSG_ID_RE.sub("", raw).strip()
-    # 裸 rewrite（不带参数）= 重发：让模型重新生成当前版本的回复
-    if re.match(r"^[^\w]?rewrite\s*$", raw, re.IGNORECASE):
-        return "resend", None, None, None
-
-    match = re.match(
-        r"^[^\w]?rewrite\s+(get|set|view|user|ai|u|a)\b\s*(.*)$",
-        raw,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
-        return (
-            None,
-            None,
-            None,
-            "指令格式错误，应为 rewrite u|ai <旧文本> <新文本> / get / set n / view n",
-        )
-
-    sub = match.group(1).lower()
-    rest = match.group(2).strip()
-
-    if sub == "get":
-        if rest:
-            return None, None, None, "/rewrite get 不需要参数"
-        return "get", None, None, None
-
-    if sub in {"set", "view"}:
-        if not rest.isdigit():
-            return None, None, None, f"/rewrite {sub} 需要一个版本号（0 表示原版）"
-        return sub, int(rest), None, None
-
-    target = {"u": "user", "a": "ai"}.get(sub, sub)
-    args_str = rest
-
+def _parse_two_args(
+    args_str: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """解析「旧文本 新文本」两个参数，支持引号/括号包裹，返回 (旧, 新, 错误)。"""
     delim_pairs = [
         ('"', '"'),
         ("'", "'"),
@@ -397,31 +391,94 @@ def _parse_rewrite_args(
             end_idx = args_str.find(end, pos)
             if end_idx == -1:
                 break
-            rest = args_str[end_idx + len(end):].lstrip()
+            remainder = args_str[end_idx + len(end):].lstrip()
             if (
-                rest.startswith(start)
-                and rest.endswith(end)
-                and len(rest) >= len(start) + len(end)
+                remainder.startswith(start)
+                and remainder.endswith(end)
+                and len(remainder) >= len(start) + len(end)
             ):
                 return (
-                    target,
                     args_str[len(start):end_idx],
-                    rest[len(start):-len(end)],
+                    remainder[len(start):-len(end)],
                     None,
                 )
             pos = end_idx + len(end)
 
         close_idx = args_str.find(end, len(start))
         if close_idx == -1:
-            return None, None, None, f"未找到匹配的结束符号: {repr(end)}"
+            return None, None, f"未找到匹配的结束符号: {repr(end)}"
         if not args_str[close_idx + len(end):].strip():
-            return None, None, None, "参数数量不足，需要两个参数（旧文本 和 新文本）"
-        return None, None, None, "两个参数必须使用相同的包裹符号（检查引号是否成对）"
+            return None, None, "参数数量不足，需要两个参数（旧文本 和 新文本）"
+        return None, None, "两个参数必须使用相同的包裹符号（检查引号是否成对）"
 
-    tokens = args_str.split()
-    if len(tokens) != 2:
-        return None, None, None, "需要两个参数（若文本含空格，请使用引号或括号包裹）"
-    return target, tokens[0], tokens[1], None
+    parts = args_str.split(maxsplit=1)
+    if len(parts) != 2:
+        return None, None, "需要两个参数（若文本含空格，请使用引号或括号包裹）"
+    return parts[0], parts[1].strip(), None
+
+
+def _parse_rewrite_args(
+    raw: str,
+) -> Tuple[Optional[str], Any, Any, Optional[str]]:
+    """解析 /rewrite 参数，返回 (动作, 参数1, 参数2, 错误)。
+
+    动作：resend / user / user_add / ai / exai / get / set / view。
+    """
+    raw = _MSG_ID_RE.sub("", raw).strip()
+    # 裸 rewrite（不带参数）= 重发：让模型重新生成当前版本的回复
+    if re.match(r"^[^\w]?rewrite\s*$", raw, re.IGNORECASE):
+        return "resend", None, None, None
+
+    match = re.match(
+        r"^[^\w]?rewrite\s+(get|set|view|user|ai|u|a|exai|ex|e)\b\s*(.*)$",
+        raw,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return (
+            None,
+            None,
+            None,
+            "指令格式错误，应为 rewrite u|ai|exai <旧文本> <新文本> / get / set n / view n",
+        )
+
+    sub = match.group(1).lower()
+    rest = match.group(2).strip()
+
+    if sub == "get":
+        if rest:
+            return None, None, None, "/rewrite get 不需要参数"
+        return "get", None, None, None
+
+    if sub in {"set", "view"}:
+        if not rest.isdigit():
+            return None, None, None, f"/rewrite {sub} 需要一个版本号（0 表示原版）"
+        return sub, int(rest), None, None
+
+    if sub in {"exai", "ex", "e"}:
+        index = 0
+        numbered = re.match(r"^-\s*(\d+)\s+(.*)$", rest, re.DOTALL)
+        if numbered:
+            index = int(numbered.group(1))
+            rest = numbered.group(2).strip()
+        old, new, err = _parse_two_args(rest)
+        if err:
+            return None, None, None, err
+        return "exai", (index, old), new, None
+
+    if sub in {"user", "u"}:
+        add_match = re.match(r"^-add\b\s*(.*)$", rest, re.IGNORECASE | re.DOTALL)
+        if add_match:
+            addition = _strip_quotes(add_match.group(1).strip())
+            if not addition:
+                return None, None, None, "追加内容不能为空"
+            return "user_add", addition, None, None
+
+    target = {"u": "user", "a": "ai"}.get(sub, sub)
+    old, new, err = _parse_two_args(rest)
+    if err:
+        return None, None, None, err
+    return target, old, new, None
 
 
 def _umo_matches(umo: str, pattern: str) -> bool:
@@ -499,6 +556,14 @@ class ConversationEnhance(Star):
         self._quotas: dict[str, list[float]] | None = None
         #: 配额读写锁
         self._quota_lock = asyncio.Lock()
+        #: AI 续写扩展记录（懒加载：首次访问才读磁盘）
+        self._ext_data: dict | None = None
+        #: 扩展记录读写锁
+        self._ext_lock = asyncio.Lock()
+        #: 剪切板内容（懒加载：首次访问才读磁盘）
+        self._clipboard_data: dict | None = None
+        #: 剪切板读写锁
+        self._clipboard_lock = asyncio.Lock()
         #: 等待官方链路回填回复的重写任务：umo -> 任务
         self._pending_rewrite: dict[str, dict] = {}
         #: 暂存并发锁（同遗忘插件）
@@ -1001,18 +1066,22 @@ class ConversationEnhance(Star):
             return
 
         round_ = rounds[number - 1]
+        delay = self._float("show_delay_seconds", 10.0)
 
         # 先发用户侧（同一轮的多条 user 消息合并成一条）
         if round_.user_texts:
             await event.send(event.plain_result(round_.user_text))
 
-        await asyncio.sleep(self._float("show_delay_seconds", 10.0))
+        await asyncio.sleep(delay)
 
-        # AI 侧按条发送，不合并，也不发送工具调用内容
+        # AI 侧按条发送，不合并，也不发送工具调用内容；
+        # 多条 AI 消息之间同样按 show_delay_seconds 等待，避免连发刷屏。
         if not round_.assistant_texts:
             await event.send(event.plain_result("（该轮没有 AI 回复）"))
             return
-        for text in round_.assistant_texts:
+        for index, text in enumerate(round_.assistant_texts):
+            if index:
+                await asyncio.sleep(delay)
             await event.send(event.plain_result(text))
 
     @filter.command("fork")
@@ -1060,6 +1129,10 @@ class ConversationEnhance(Star):
             self._reply(event, f"创建分支失败：{type(exc).__name__}: {exc}")
             return
 
+        # 扩展记录跟着分支一起复制，分支里的 pop/list/重写才能对上
+        if self._aicontinue_enabled():
+            self._ext_copy_for_fork(conv.cid, new_cid, number)
+
         self._reply(
             event,
             "已创建分支："
@@ -1067,6 +1140,214 @@ class ConversationEnhance(Star):
             f"包含第 1 ~ {number} 轮，共 {len(branch_history)} 条记录。\n"
             "原对话内容保留不变，当前已切换到新分支。",
         )
+
+    # ------------------------------------------------------------- 剪切板
+
+    def _clipboard_enabled(self) -> bool:
+        return self._as_bool(self._raw("clipboard_enabled", True), True)
+
+    @staticmethod
+    def _clipboard_scope(event: AstrMessageEvent) -> str:
+        """按会话 + 发送者区分剪切板，群聊里不会串到别人。"""
+        try:
+            sender_id = event.get_sender_id()
+        except Exception:
+            sender_id = ""
+        return (
+            f"{event.unified_msg_origin}|{sender_id}"
+            if sender_id
+            else str(event.unified_msg_origin)
+        )
+
+    def _clipboard_pattern(self):
+        prefix = str(self._raw("clipboard_prefix", "{{") or "")
+        suffix = str(self._raw("clipboard_suffix", "}}") or "")
+        if not prefix or not suffix:
+            return None
+        return re.compile(
+            re.escape(prefix) + r"(?:PASTE|粘贴|P)" + re.escape(suffix),
+            re.IGNORECASE,
+        )
+
+    def _clipboard_usage(self) -> str:
+        """帮助文本里回显当前生效的前后缀，方便用户直接照抄占位符。"""
+        prefix = str(self._raw("clipboard_prefix", "{{") or "")
+        suffix = str(self._raw("clipboard_suffix", "}}") or "")
+        if not prefix or not suffix:
+            placeholder = "未启用（clipboard_prefix 或 clipboard_suffix 为空）"
+        else:
+            placeholder = (
+                f"{prefix}PASTE{suffix}（等同 {prefix}粘贴{suffix}、{prefix}P{suffix}，忽略大小写）"
+            )
+        return USAGE_CLIPBOARD.format(placeholder=placeholder)
+
+    @filter.event_message_type(EventMessageType.ALL, priority=1000)
+    async def clipboard_paste(self, event: AstrMessageEvent) -> None:
+        """把消息（含指令参数）里的占位符替换成剪切板内容，然后继续原流程。"""
+        if not self._clipboard_enabled():
+            return
+        pattern = self._clipboard_pattern()
+        if pattern is None:
+            return
+        text = event.message_str or ""
+        if not text or not pattern.search(text):
+            return
+        content = self._clipboard_content(event)
+        if not content:
+            logger.info("[clipboard] 命中占位符但剪切板为空，保持原文")
+            return
+
+        # 平台/其它插件（如 qq_tools）可能已在本条消息末尾追加 [MSG_ID:xxx]，
+        # 替换后一并剥掉，避免剪切板内容或后续上下文带上内部标记。
+        replaced = _MSG_ID_RE.sub("", pattern.sub(lambda _match: content, text)).strip()
+        event.message_str = replaced
+        try:
+            if getattr(event, "message_obj", None) is not None:
+                event.message_obj.message_str = replaced
+                for component in getattr(event.message_obj, "message", []) or []:
+                    component_text = getattr(component, "text", None)
+                    if isinstance(component_text, str) and (
+                        pattern.search(component_text)
+                        or _MSG_ID_RE.search(component_text)
+                    ):
+                        component.text = _MSG_ID_RE.sub(
+                            "",
+                            pattern.sub(lambda _match: content, component_text),
+                        ).strip()
+        except Exception:
+            logger.debug("[clipboard] 同步消息链文本失败", exc_info=True)
+        logger.info(f"[clipboard] 已替换占位符（{len(text)} -> {len(replaced)} 字）")
+
+    @filter.command("clipboard")
+    @_command_guard("clipboard")
+    async def cmd_clipboard(self, event: AstrMessageEvent) -> None:
+        """设置、查看或清空当前用户的剪切板"""
+        if not self._clipboard_enabled():
+            self._reply(
+                event,
+                "剪切板功能未开启，请先在插件配置中打开 clipboard_enabled。",
+            )
+            return
+
+        rest = re.sub(
+            r"^\s*[^\w]?clipboard\b",
+            "",
+            _MSG_ID_RE.sub("", event.message_str or ""),
+            count=1,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
+        match = re.match(
+            r"^(set|设置|get|获取|clear|清空|sed|替换|cover|覆盖|add|追加)\b\s*(.*)$",
+            rest,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            self._reply(event, self._clipboard_usage())
+            return
+        action = match.group(1).lower()
+        raw_argument = match.group(2).strip()
+
+        if action in {"get", "获取"}:
+            content = self._clipboard_content(event)
+            if not content:
+                self._reply(event, "剪切板为空。")
+                return
+            limit = max(200, self._int("clipboard_max_chars", 2000))
+            self._reply(event, truncate(content, limit))
+            return
+
+        if action in {"clear", "清空"}:
+            async with self._clipboard_lock:
+                data = self._load_clipboard()
+                data.pop(self._clipboard_scope(event), None)
+                self._save_clipboard()
+            self._reply(event, "剪切板已清空。")
+            return
+
+        if action in {"sed", "替换"}:
+            old, new, err = _parse_two_args(_MSG_ID_RE.sub("", raw_argument))
+            if err:
+                self._reply(event, f"[FAIL] {err}")
+                return
+            content = self._clipboard_content(event)
+            if not content:
+                self._reply(event, "[FAIL] 剪切板为空，无法替换")
+                return
+            if old not in content:
+                self._reply(event, "[FAIL] 未找到匹配的原文，请检查后重试")
+                return
+            if content.count(old) > 1:
+                self._reply(
+                    event,
+                    "[FAIL] 匹配到多处相同的文本，请提供更多特征文本以避免歧义",
+                )
+                return
+            updated = content.replace(old, new, 1)
+            async with self._clipboard_lock:
+                self._load_clipboard()[self._clipboard_scope(event)] = updated
+                self._save_clipboard()
+            self._reply(event, f"已替换剪切板内容（{len(updated)} 字）。")
+            return
+
+        if action in {"add", "追加"}:
+            addition = _strip_quotes(_MSG_ID_RE.sub("", raw_argument)).strip()
+            if not addition:
+                self._reply(event, "[FAIL] 追加内容为空")
+                return
+            async with self._clipboard_lock:
+                data = self._load_clipboard()
+                scope = self._clipboard_scope(event)
+                updated = f"{self._clipboard_content(event)}{addition}"
+                data[scope] = updated
+                self._save_clipboard()
+            self._reply(event, f"已追加到剪切板（{len(updated)} 字）。")
+            return
+
+        argument = _strip_quotes(_MSG_ID_RE.sub("", raw_argument)).strip()
+        if not argument:
+            self._reply(event, "[FAIL] 内容为空，用法 /clipboard set 内容")
+            return
+        async with self._clipboard_lock:
+            data = self._load_clipboard()
+            data[self._clipboard_scope(event)] = argument
+            self._save_clipboard()
+        label = "已覆盖剪切板" if action in {"cover", "覆盖"} else "已写入剪切板"
+        self._reply(event, f"{label}（{len(argument)} 字）。")
+
+    @filter.command("aicontinue")
+    @_command_guard("aicontinue")
+    async def cmd_aicontinue(self, event: AstrMessageEvent) -> None:
+        """让 AI 接着上一条回复继续输出，并管理本轮扩展"""
+        if not self._aicontinue_ready(event):
+            return
+
+        args = _command_args(event.message_str)
+        sub = args[0].lower() if args else ""
+        if sub in {"pop", "弹出", "弹"}:
+            await self._ext_pop(event)
+            return
+        if sub in {"list", "列出", "列表"}:
+            page = int(args[1]) if len(args) > 1 and args[1].isdigit() else 1
+            await self._ext_list(event, page)
+            return
+        if sub in {"rewrite", "重写"}:
+            await self._ext_generate(event, replace_last=True)
+            return
+        if sub in {"cancel", "取消", "清空"}:
+            await self._ext_cancel(event)
+            return
+        if sub:
+            self._reply(event, USAGE_AICONTINUE)
+            return
+        await self._ext_generate(event)
+
+    @filter.command("aicontinue_cancel")
+    @_command_guard("aicontinue")
+    async def cmd_aicontinue_cancel(self, event: AstrMessageEvent) -> None:
+        """取消本轮的全部扩展"""
+        if not self._aicontinue_ready(event):
+            return
+        await self._ext_cancel(event)
 
     @filter.command("rewrite")
     @_command_guard("rewrite")
@@ -1086,6 +1367,13 @@ class ConversationEnhance(Star):
             self._reply(event, "[FAIL] 修改 AI 记忆功能未开启")
             return
 
+        if action == "exai":
+            if not self._aicontinue_ready(event):
+                return
+            index, old = arg1 if isinstance(arg1, tuple) else (0, "")
+            await self._handle_ext_rewrite(event, int(index), str(old), str(arg2 or ""))
+            return
+
         if action == "get":
             await self._handle_rewrite_version(event, "get", 0)
             return
@@ -1097,6 +1385,12 @@ class ConversationEnhance(Star):
                 await self._plugin_user_rewrite(event, str(arg1 or ""), str(arg2 or ""))
             else:
                 await self._prepare_user_rewrite(event, str(arg1 or ""), str(arg2 or ""))
+            return
+        if action == "user_add":
+            if self._rewrite_mode() == "plugin":
+                await self._plugin_user_add(event, str(arg1 or ""))
+            else:
+                await self._prepare_user_add(event, str(arg1 or ""))
             return
         if action == "resend":
             if self._rewrite_mode() == "plugin":
@@ -1130,12 +1424,15 @@ class ConversationEnhance(Star):
             "【对话增强】改写帮助\n"
             "重发（重新生成上一条回复，不改提示词）：/rewrite\n"
             '修改自己最后一条消息并重新生成回复：/rewrite user|u "旧文本" "新文本"\n'
+            '在自己最后一条消息末尾追加内容并重新生成：/rewrite u -add "追加内容"\n'
             '修改 AI 最后一条回复（只改记忆，不重新生成）：/rewrite ai|a "旧文本" "新文本"\n'
+            '修改本轮的某条续写扩展：/rewrite exai|e [-序号] "旧文本" "新文本"\n'
             "查看版本状态：/rewrite get（当前已重写 n 次，现在是第几版）\n"
             "切换版本：/rewrite set n（0 为原版）\n"
             "预览某版回复原文：/rewrite view n\n"
             f"当前生成链路：{self._rewrite_mode()}（可在插件配置 rewrite_mode 切换）\n"
-            "支持子串替换，若重复多处会提示；文本含空格请用引号或括号包裹。\n"
+            "支持子串替换，若重复多处会提示；文本含空格请用引号或括号包裹，"
+            "不带引号时第一个词为旧文本、其余为新增内容。\n"
             "引号可嵌套，例如 /rewrite u “他说“你好”然后走了” “新的句子”。\n"
             "支持的包裹符号：英文双引号、英文单引号、半角圆括号、中文引号、直角引号",
         )
@@ -1411,7 +1708,36 @@ class ConversationEnhance(Star):
 
         new_text = user_text.replace(old, new, 1)
         content = system_items + [{"type": "text", "text": new_text}]
+        await self._prepare_user_version(event, conv, history, last_user_idx, content)
 
+    async def _prepare_user_add(
+        self, event: AstrMessageEvent, addition: str
+    ) -> None:
+        """在最后一条用户消息末尾追加内容，并交给 AstrBot 正常链路重新生成。"""
+        conv = await self._current_conversation(event)
+        if conv is None:
+            return
+        history = self._history_list(conv.history)
+        last_user_idx, last_user = self._find_last_by_role(history, "user")
+        if last_user_idx == -1:
+            self._reply(event, "[FAIL] 没有找到用户消息")
+            return
+
+        user_text, system_items = self._split_content(last_user.get("content"))
+        new_text = f"{user_text}{addition}"
+        content = system_items + [{"type": "text", "text": new_text}]
+        await self._prepare_user_version(event, conv, history, last_user_idx, content)
+
+    async def _prepare_user_version(
+        self,
+        event: AstrMessageEvent,
+        conv: Any,
+        history: List[dict],
+        last_user_idx: int,
+        content: Any,
+    ) -> None:
+        """记录新版本并交给官方链路生成回复。"""
+        user_text, _ = self._split_content(content)
         rec = await self._turn_record(
             event.unified_msg_origin, conv.cid, history, last_user_idx
         )
@@ -1419,7 +1745,7 @@ class ConversationEnhance(Star):
         version = len(rec.versions)
 
         if not await self._launch_native_rewrite(
-            event, conv, history, rec, new_text, version, content=content
+            event, conv, history, rec, user_text, version, content=content
         ):
             rec.versions.pop()
             self._reply(event, "[FAIL] 未能交给 AstrBot 生成回复，已保留原对话")
@@ -1435,15 +1761,22 @@ class ConversationEnhance(Star):
             self._reply(event, "[FAIL] 没有找到可重发的用户消息")
             return
 
-        user_text, _ = self._split_content(last_user.get("content"))
         rec = await self._turn_record(
             event.unified_msg_origin, conv.cid, history, last_user_idx
         )
-        version = int(rec.current or 0)
+        # 重发也记一版：沿用当前版本的用户消息，只追加新的回复，
+        # 这样 /rewrite get|view|set 能看到每次重新生成的结果，原版也不会被覆盖。
+        content = self._current_version_content(rec)
+        if content is None:
+            content = last_user.get("content")
+        user_text, _ = self._split_content(content)
+        rec.versions.append({"content": content, "assistant": ""})
+        version = len(rec.versions)
 
         if not await self._launch_native_rewrite(
-            event, conv, history, rec, user_text, version
+            event, conv, history, rec, user_text, version, content=content
         ):
+            rec.versions.pop()
             self._reply(event, "[FAIL] 未能交给 AstrBot 重新生成，已保留原对话")
 
     # ---- 插件自建流水线（rewrite_mode=plugin） ----
@@ -1533,6 +1866,21 @@ class ConversationEnhance(Star):
                     rec.current = version
             rec.touch()
 
+        # 扩展跟随重写版本：新版本从没有扩展开始
+        if self._aicontinue_enabled():
+            base_len = int(rec.base_len or 0)
+            round_no = 1 + sum(
+                1
+                for msg in history[:base_len]
+                if isinstance(msg, dict) and msg.get("role") == "user"
+            )
+            user_text = ""
+            if 0 <= base_len < len(new_history):
+                user_text, _ = self._split_content(new_history[base_len].get("content"))
+            self._ext_note_version(
+                conv.cid, round_no, int(version), user_text, assistant_text
+            )
+
         # 阻止 AstrBot 再走一遍默认 LLM 链路（否则会重复生成一条回复）
         try:
             event.should_call_llm(True)
@@ -1563,6 +1911,34 @@ class ConversationEnhance(Star):
 
         new_text = user_text.replace(old, new, 1)
         content = system_items + [{"type": "text", "text": new_text}]
+        await self._plugin_user_version(event, conv, history, last_user_idx, content)
+
+    async def _plugin_user_add(
+        self, event: AstrMessageEvent, addition: str
+    ) -> None:
+        """插件流水线：在最后一条用户消息末尾追加内容并重新生成回复。"""
+        conv = await self._current_conversation(event)
+        if conv is None:
+            return
+        history = self._history_list(conv.history)
+        last_user_idx, last_user = self._find_last_by_role(history, "user")
+        if last_user_idx == -1:
+            self._reply(event, "[FAIL] 没有找到用户消息")
+            return
+
+        user_text, system_items = self._split_content(last_user.get("content"))
+        new_text = f"{user_text}{addition}"
+        content = system_items + [{"type": "text", "text": new_text}]
+        await self._plugin_user_version(event, conv, history, last_user_idx, content)
+
+    async def _plugin_user_version(
+        self,
+        event: AstrMessageEvent,
+        conv: Any,
+        history: List[dict],
+        last_user_idx: int,
+        content: Any,
+    ) -> None:
         contexts = history[:last_user_idx] + [{"role": "user", "content": content}]
 
         rec = await self._turn_record(
@@ -1598,10 +1974,16 @@ class ConversationEnhance(Star):
         rec = await self._turn_record(
             event.unified_msg_origin, conv.cid, history, last_user_idx
         )
-        version = int(rec.current or 0)
+        # 同官方链路：重发追加一版，保留原版与之前每次重新生成的结果。
+        content = self._current_version_content(rec)
+        if content is None:
+            content = history[last_user_idx].get("content")
+        rec.versions.append({"content": content, "assistant": ""})
+        version = len(rec.versions)
 
         assistant_text = await self._plugin_generate(event, conv, contexts)
         if assistant_text is None:
+            rec.versions.pop()
             return
 
         new_history = contexts + [
@@ -1651,6 +2033,12 @@ class ConversationEnhance(Star):
             "version": version,
             "content": content,
             "base_len": base_len,
+            "round_no": 1
+            + sum(
+                1
+                for msg in base
+                if isinstance(msg, dict) and msg.get("role") == "user"
+            ),
             "event": event,
         }
 
@@ -1676,6 +2064,44 @@ class ConversationEnhance(Star):
         """清掉挂起的重写任务。"""
         self._pending_rewrite.pop(umo, None)
 
+    def _ext_tail_texts(
+        self, umo: str, cid: str, history: List[dict], last_user_idx: int
+    ) -> List[str]:
+        """本轮历史尾部已对齐的扩展文本。
+
+        /rewrite 取「原始回复」时要排除这些消息，否则会把扩展当成原始回复。
+        """
+        if not self._aicontinue_enabled() or last_user_idx < 0:
+            return []
+        rounds = build_rounds(
+            history,
+            strip_reminder=self._bool("strip_system_reminder", True),
+        )
+        if not rounds or rounds[-1].start != last_user_idx:
+            return []
+        round_ = rounds[-1]
+        record = self._ext_round_record(cid, len(rounds), anchor_text=round_.user_text)
+        if record is None:
+            return []
+        rewrite = (self._rewrite_store.get(umo) or {}).get(cid)
+        if rewrite is not None and int(rewrite.base_len) == round_.start:
+            version = int(rewrite.current or 0)
+        else:
+            version = int(record.get("active") or 0)
+        entry = self._ext_version_entry(record, version)
+        if entry is None:
+            return []
+        exts = [str(text) for text in entry.get("exts") or [] if str(text).strip()]
+        entries = self._ext_round_entries(history, round_)
+        aligned = 0
+        while (
+            aligned < len(exts)
+            and aligned < len(entries)
+            and entries[len(entries) - 1 - aligned][1] == exts[len(exts) - 1 - aligned]
+        ):
+            aligned += 1
+        return exts[len(exts) - aligned:] if aligned else []
+
     async def _turn_record(
         self, umo: str, cid: str, history: List[dict], last_user_idx: int
     ) -> "RewriteRecord":
@@ -1686,7 +2112,11 @@ class ConversationEnhance(Star):
             if rec is None or int(rec.base_len) != last_user_idx:
                 last_user = history[last_user_idx]
                 assistant_text = ""
-                for msg in history[last_user_idx + 1 :]:
+                # 排除本轮末尾的 AI 续写扩展，只取原始回复
+                end = len(history) - len(
+                    self._ext_tail_texts(umo, cid, history, last_user_idx)
+                )
+                for msg in history[last_user_idx + 1 : end]:
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
                         text, _ = self._split_content(msg.get("content"))
                         if text:
@@ -1701,6 +2131,16 @@ class ConversationEnhance(Star):
             else:
                 rec.touch()
             return rec
+
+    @staticmethod
+    def _current_version_content(rec: "RewriteRecord") -> Any:
+        """取当前版本的用户消息内容；0 表示原版。"""
+        current = int(rec.current or 0)
+        if current <= 0:
+            return rec.original_content
+        if 0 < current <= len(rec.versions):
+            return rec.versions[current - 1].get("content")
+        return rec.original_content
 
     async def _handle_rewrite_version(
         self, event: AstrMessageEvent, action: str, number: int
@@ -1761,6 +2201,9 @@ class ConversationEnhance(Star):
                     "content": [{"type": "text", "text": entry["assistant"]}],
                 }
             )
+        # 扩展跟随重写版本：切回哪一版，就把那一版的扩展重新接在后面
+        if self._aicontinue_enabled():
+            self._ext_prepare_version(conv.cid, restored, number)
         try:
             await self.context.conversation_manager.update_conversation(
                 event.unified_msg_origin, conv.cid, history=restored
@@ -1769,6 +2212,8 @@ class ConversationEnhance(Star):
             logger.error(f"[rewrite] 切换版本失败: {traceback.format_exc()}")
             self._reply(event, "[FAIL] 切换版本失败")
             return
+        if self._aicontinue_enabled():
+            self._ext_commit_version(conv.cid, restored, number)
 
         async with self._rewrite_lock:
             rec.current = number
@@ -1816,6 +2261,15 @@ class ConversationEnhance(Star):
                 rec.versions[index]["assistant"] = text
                 rec.current = version
             rec.touch()
+        # 扩展跟随重写版本：新版本从没有扩展开始
+        if self._aicontinue_enabled():
+            self._ext_note_version(
+                str(pending.get("cid") or ""),
+                int(pending.get("round_no") or 0),
+                version,
+                str(pending.get("user") or ""),
+                text,
+            )
         logger.info(f"[rewrite] 已记录第 {version} 版回复（{len(text)} 字）")
 
     async def _handle_ai_rewrite(
@@ -1848,7 +2302,631 @@ class ConversationEnhance(Star):
             logger.error(f"保存 AI 记忆失败: {traceback.format_exc()}")
             self._reply(event, "[FAIL] 保存失败")
             return
+        # 改到的可能是扩展消息，同步扩展记录，避免下次 pop/重写时对不上。
+        self._ext_note_external_edit(curr_cid, history, last_ai_idx)
         self._reply(event, "[OK] AI 记忆已修正，下次对话将基于新记忆")
+
+    # ------------------------------------------------------ AI 续写扩展（/aicontinue）
+    # 扩展是普通的 assistant 消息，追加在最后一轮末尾：后续对话、/show、/fork
+    # 都能自然带上；插件另存一份 JSON（按 对话 ID + 轮次 + 重写版本），用于
+    # pop/list/取消、/rewrite exai 以及跟随 /rewrite 的版本切换。
+
+    def _aicontinue_enabled(self) -> bool:
+        return self._as_bool(
+            self._permission_config("aicontinue").get("enabled"), False
+        )
+
+    def _aicontinue_ready(self, event: AstrMessageEvent) -> bool:
+        """功能开关 + 权限；未开启时提示并返回 False。"""
+        if not self._aicontinue_enabled():
+            self._reply(
+                event,
+                "AI 续写扩展功能未开启，请先在插件配置中打开 "
+                "aicontinue_permission 的 enabled。",
+            )
+            return False
+        return self._permission_ok(event, "aicontinue")
+
+    def _aicontinue_max(self) -> int:
+        """本轮允许的扩展条数，0 表示不限制。"""
+        try:
+            return max(0, int(self._raw("aicontinue_max", 3)))
+        except (TypeError, ValueError):
+            return 3
+
+    def _ext_path(self) -> Path:
+        """扩展记录文件：data/plugin_data/<插件名>/aicontinue.json。"""
+        return StarTools.get_data_dir(PLUGIN_NAME) / "aicontinue.json"
+
+    def _load_ext(self) -> dict:
+        if self._ext_data is None:
+            self._ext_data = self._read_ext()
+        return self._ext_data
+
+    def _read_ext(self) -> dict:
+        try:
+            with self._ext_path().open(encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("conversations"), dict):
+                return data
+            logger.warning("[aicontinue] aicontinue.json 结构异常，已忽略")
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.error(f"[aicontinue] 读取扩展记录失败: {traceback.format_exc()}")
+        return {"version": 1, "conversations": {}}
+
+    def _save_ext(self) -> bool:
+        try:
+            path = self._ext_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(self._load_ext(), fh, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+            return True
+        except Exception:
+            logger.error(f"[aicontinue] 保存扩展记录失败: {traceback.format_exc()}")
+            return False
+
+    @staticmethod
+    def _ext_digest(text: str) -> str:
+        """校验用摘要：压平空白后再哈希。"""
+        normalized = re.sub(r"\s+", " ", text or "").strip()
+        return hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+
+    def _ext_round_record(
+        self,
+        cid: str,
+        round_no: int,
+        create: bool = False,
+        anchor_text: str = "",
+    ) -> Optional[dict]:
+        """取某对话某轮的扩展记录（含各重写版本）。
+
+        轮次号是主键；若轮次号对不上（撤回插件删了更早的轮次导致编号平移），
+        再用各版本记录里的用户消息摘要兜底找回，保证撤回恢复后仍能复用。
+        """
+        conversations = self._load_ext().setdefault("conversations", {})
+        conv = conversations.get(cid)
+        if conv is None:
+            if not create:
+                return None
+            conv = {"rounds": {}}
+            conversations[cid] = conv
+        rounds = conv.setdefault("rounds", {})
+        key = str(int(round_no))
+        record = rounds.get(key)
+        if record is None and anchor_text:
+            anchor = self._ext_digest(anchor_text)
+            best_key = None
+            for candidate_key, candidate in rounds.items():
+                if not isinstance(candidate, dict) or not str(candidate_key).isdigit():
+                    continue
+                versions = candidate.get("versions") or {}
+                if any(
+                    isinstance(item, dict) and str(item.get("user")) == anchor
+                    for item in versions.values()
+                ):
+                    if best_key is None or abs(int(candidate_key) - round_no) < abs(
+                        int(best_key) - round_no
+                    ):
+                        best_key = candidate_key
+            if best_key is not None:
+                logger.info(
+                    f"[aicontinue] 轮次号变化（{best_key} -> {key}），按用户消息找回扩展记录"
+                )
+                record = rounds[best_key]
+        if record is None and create:
+            record = {"active": 0, "versions": {}, "updated_at": time.time()}
+            rounds[key] = record
+        return record
+
+    @staticmethod
+    def _ext_version_entry(record: dict, version: int, create: bool = False) -> Optional[dict]:
+        versions = record.setdefault("versions", {})
+        key = str(int(version))
+        entry = versions.get(key)
+        if entry is None and create:
+            entry = {"user": "", "base": "", "exts": []}
+            versions[key] = entry
+        return entry
+
+    def _ext_round_entries(self, history: List[dict], round_: Round) -> List[Tuple[int, str]]:
+        """该轮内所有带正文的 assistant 消息：[(历史下标, 文本)]，跳过工具调用。"""
+        strip_reminder = self._bool("strip_system_reminder", True)
+        entries: List[Tuple[int, str]] = []
+        for index in range(round_.start, round_.end + 1):
+            msg = history[index] if index < len(history) else None
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            text = "\n".join(
+                extract_texts(msg.get("content"), strip_reminder=strip_reminder)
+            ).strip()
+            if text:
+                entries.append((index, text))
+        return entries
+
+    async def _ext_context(
+        self, event: AstrMessageEvent
+    ) -> Optional[Tuple[Any, List[dict], int, Round]]:
+        """取当前对话、历史、最后一轮编号与轮次；失败时已回复。"""
+        conv = await self._current_conversation(event)
+        if conv is None:
+            return None
+        history = self._history_list(conv.history)
+        rounds = build_rounds(
+            history,
+            strip_reminder=self._bool("strip_system_reminder", True),
+        )
+        if not rounds or not rounds[-1].user_texts:
+            self._reply(event, "当前还没有可扩展的对话轮次。")
+            return None
+        return conv, history, len(rounds), rounds[-1]
+
+    def _ext_active_version(
+        self, event: AstrMessageEvent, cid: str, round_: Round, record: dict
+    ) -> int:
+        """当前生效的重写版本：优先跟随 /rewrite 的暂存，否则用记录里的值。"""
+        rewrite = (self._rewrite_store.get(event.unified_msg_origin) or {}).get(cid)
+        if rewrite is not None and int(rewrite.base_len) == round_.start:
+            return int(rewrite.current or 0)
+        return int(record.get("active") or 0)
+
+    def _ext_locate(
+        self, history: List[dict], round_: Round, record: dict, version: int
+    ) -> Tuple[dict, List[str], List[Tuple[int, int, str]], Optional[Tuple[int, str]]]:
+        """对齐历史与记录。
+
+        返回 (版本记录, 该版本的扩展文本, 已出现在历史里的扩展, 原始回复消息)。
+        扩展文本以记录为准，历史里暂时找不到也不删记录（撤回恢复后还能继续用）；
+        「已出现在历史里的扩展」每项为 (记录下标, 历史下标, 文本)，按记录顺序排列。
+        """
+        entry = self._ext_version_entry(record, version, create=True)
+        exts = [str(text) for text in entry.get("exts") or [] if str(text).strip()]
+        entries = self._ext_round_entries(history, round_)
+
+        matched = 0
+        while (
+            matched < len(exts)
+            and matched < len(entries)
+            and entries[len(entries) - 1 - matched][1] == exts[len(exts) - 1 - matched]
+        ):
+            matched += 1
+        start = len(exts) - matched
+        paired = [
+            (
+                start + offset,
+                entries[len(entries) - matched + offset][0],
+                entries[len(entries) - matched + offset][1],
+            )
+            for offset in range(matched)
+        ]
+        base_pair = (
+            entries[len(entries) - matched - 1]
+            if len(entries) - matched - 1 >= 0
+            else None
+        )
+
+        if matched < len(exts):
+            logger.info(
+                f"[aicontinue] 历史里只找到 {matched}/{len(exts)} 条扩展，记录保持不变"
+            )
+        else:
+            base_text = base_pair[1] if base_pair else ""
+            if not entry.get("base"):
+                entry["base"] = self._ext_digest(base_text)
+            elif entry["base"] != self._ext_digest(base_text):
+                logger.info("[aicontinue] 原始回复内容已变化，按当前历史覆盖校验值")
+                entry["base"] = self._ext_digest(base_text)
+        if not entry.get("user"):
+            entry["user"] = self._ext_digest(round_.user_text)
+        record["updated_at"] = time.time()
+        return entry, exts, paired, base_pair
+
+    @staticmethod
+    def _ext_paired_index(
+        paired: List[Tuple[int, int, str]], record_index: int
+    ) -> Optional[int]:
+        for index, history_index, _ in paired:
+            if index == record_index:
+                return history_index
+        return None
+
+    async def _ext_call_llm(
+        self, event: AstrMessageEvent, conv: Any, history: List[dict]
+    ) -> Optional[str]:
+        """按历史上下文生成一段续写，失败返回 None。"""
+        system_prompt = await self._load_system_prompt(
+            event.unified_msg_origin, conv.cid
+        )
+        system_prompt = self._apply_prompt_custom(event, system_prompt)
+
+        contexts: List[Any] = []
+        if system_prompt:
+            contexts.append(SystemMessageSegment(content=[TextPart(text=system_prompt)]))
+        contexts.extend(self._history_to_message_segments(history))
+        contexts.append(
+            UserMessageSegment(content=[TextPart(text=AICONTINUE_INSTRUCTION)])
+        )
+        try:
+            prov_id = await self.context.get_current_chat_provider_id(
+                event.unified_msg_origin
+            )
+            resp = await self.context.llm_generate(
+                chat_provider_id=prov_id, contexts=contexts
+            )
+        except asyncio.TimeoutError:
+            logger.error("[aicontinue] 调用 LLM 超时")
+            self._reply(event, "[FAIL] 调用 LLM 超时，本轮扩展未变化")
+            return None
+        except Exception:
+            logger.error(f"[aicontinue] 调用 LLM 失败: {traceback.format_exc()}")
+            self._reply(event, "[FAIL] 调用 LLM 失败，本轮扩展未变化")
+            return None
+
+        text = str(getattr(resp, "completion_text", "") or "").strip()
+        if not text:
+            logger.warning("[aicontinue] 模型返回空回复")
+            self._reply(event, "[FAIL] 模型返回空回复，本轮扩展未变化")
+            return None
+        return text
+
+    @staticmethod
+    def _ext_message(text: str) -> dict:
+        return {"role": "assistant", "content": [{"type": "text", "text": text}]}
+
+    async def _ext_persist(
+        self,
+        event: AstrMessageEvent,
+        conv: Any,
+        history: List[dict],
+    ) -> bool:
+        """把历史写回对话并保存扩展记录。"""
+        try:
+            await self.context.conversation_manager.update_conversation(
+                event.unified_msg_origin, conv.cid, history=history
+            )
+        except Exception:
+            logger.error(f"[aicontinue] 保存对话历史失败: {traceback.format_exc()}")
+            self._reply(event, "[FAIL] 保存对话历史失败")
+            return False
+        self._save_ext()
+        return True
+
+    async def _ext_generate(
+        self, event: AstrMessageEvent, replace_last: bool = False
+    ) -> None:
+        """生成一条新扩展；replace_last 时替换掉最新一条（/aicontinue rewrite）。"""
+        ctx = await self._ext_context(event)
+        if ctx is None:
+            return
+        conv, history, round_no, round_ = ctx
+        async with self._ext_lock:
+            record = self._ext_round_record(
+                conv.cid, round_no, create=True, anchor_text=round_.user_text
+            )
+            version = self._ext_active_version(event, conv.cid, round_, record)
+            entry, exts, _, base_pair = self._ext_locate(
+                history, round_, record, version
+            )
+            if base_pair is None and not exts:
+                self._reply(event, "[FAIL] 本轮还没有 AI 回复，无法扩展")
+                return
+            if replace_last and not exts:
+                self._reply(event, "[FAIL] 本轮还没有扩展，无法重写")
+                return
+            limit = self._aicontinue_max()
+            if not replace_last and limit and len(exts) >= limit:
+                self._reply(
+                    event,
+                    f"[FAIL] 本轮扩展已达上限 {limit} 次"
+                    "（配置 aicontinue_max，0 为不限制）",
+                )
+                return
+            self._save_ext()
+
+        # 生成期间不持锁，避免卡住其他扩展操作
+        text = await self._ext_call_llm(event, conv, history)
+        if text is None:
+            return
+
+        async with self._ext_lock:
+            # 重新读历史：生成期间可能有新消息入库，直接写旧快照会覆盖掉
+            fresh = await self.context.conversation_manager.get_conversation(
+                event.unified_msg_origin, conv.cid
+            )
+            fresh_history = self._history_list(fresh.history) if fresh else history
+            fresh_rounds = build_rounds(
+                fresh_history,
+                strip_reminder=self._bool("strip_system_reminder", True),
+            )
+            if (
+                not fresh_rounds
+                or not fresh_rounds[-1].user_texts
+                or fresh_rounds[-1].start != round_.start
+            ):
+                self._reply(event, "[FAIL] 生成期间对话有新消息，已放弃本次扩展")
+                return
+            round2 = fresh_rounds[-1]
+            record2 = self._ext_round_record(
+                conv.cid, len(fresh_rounds), create=True, anchor_text=round2.user_text
+            )
+            version2 = self._ext_active_version(event, conv.cid, round2, record2)
+            entry2, exts2, paired2, base2 = self._ext_locate(
+                fresh_history, round2, record2, version2
+            )
+            if base2 is None and not exts2:
+                self._reply(event, "[FAIL] 本轮还没有 AI 回复，无法扩展")
+                return
+            if replace_last:
+                if not exts2:
+                    self._reply(event, "[FAIL] 本轮还没有扩展，无法重写")
+                    return
+                history_index = self._ext_paired_index(paired2, len(exts2) - 1)
+                if history_index is not None and 0 <= history_index < len(fresh_history):
+                    del fresh_history[history_index]
+                exts2.pop()
+
+            fresh_history.append(self._ext_message(text))
+            exts2.append(text)
+            entry2["exts"] = list(exts2)
+            entry2["user"] = self._ext_digest(round2.user_text)
+            record2["active"] = version2
+            record2["updated_at"] = time.time()
+            if not await self._ext_persist(event, conv, fresh_history):
+                return
+
+            # 本事件已经产出回复，阻止 AstrBot 再走默认 LLM 链路
+            try:
+                event.should_call_llm(True)
+            except Exception:
+                event.call_llm = True
+            self._reply(event, text)
+
+    async def _ext_pop(self, event: AstrMessageEvent) -> None:
+        ctx = await self._ext_context(event)
+        if ctx is None:
+            return
+        conv, history, round_no, round_ = ctx
+        async with self._ext_lock:
+            record = self._ext_round_record(
+                conv.cid, round_no, create=True, anchor_text=round_.user_text
+            )
+            version = self._ext_active_version(event, conv.cid, round_, record)
+            entry, exts, paired, _ = self._ext_locate(history, round_, record, version)
+            if not exts:
+                self._reply(event, "本轮还没有扩展。")
+                return
+            history_index = self._ext_paired_index(paired, len(exts) - 1)
+            if history_index is not None and 0 <= history_index < len(history):
+                del history[history_index]
+            exts.pop()
+            entry["exts"] = list(exts)
+            record["active"] = version
+            if await self._ext_persist(event, conv, history):
+                self._reply(
+                    event,
+                    f"已删除最新一条扩展，本轮还剩 {len(exts)} 条。"
+                    if exts
+                    else "已删除最新一条扩展，本轮已没有扩展。",
+                )
+
+    async def _ext_cancel(self, event: AstrMessageEvent) -> None:
+        ctx = await self._ext_context(event)
+        if ctx is None:
+            return
+        conv, history, round_no, round_ = ctx
+        async with self._ext_lock:
+            record = self._ext_round_record(
+                conv.cid, round_no, create=True, anchor_text=round_.user_text
+            )
+            version = self._ext_active_version(event, conv.cid, round_, record)
+            entry, exts, paired, _ = self._ext_locate(history, round_, record, version)
+            if not exts:
+                self._reply(event, "本轮还没有扩展。")
+                return
+            for _, history_index, _ in sorted(
+                paired, key=lambda item: item[1], reverse=True
+            ):
+                if 0 <= history_index < len(history):
+                    del history[history_index]
+            entry["exts"] = []
+            record["active"] = version
+            if await self._ext_persist(event, conv, history):
+                self._reply(event, f"已取消本轮的 {len(exts)} 条扩展。")
+
+    async def _ext_list(self, event: AstrMessageEvent, page: int) -> None:
+        ctx = await self._ext_context(event)
+        if ctx is None:
+            return
+        conv, history, round_no, round_ = ctx
+        async with self._ext_lock:
+            record = self._ext_round_record(
+                conv.cid, round_no, create=True, anchor_text=round_.user_text
+            )
+            version = self._ext_active_version(event, conv.cid, round_, record)
+            _, exts, _, _ = self._ext_locate(history, round_, record, version)
+            self._save_ext()
+
+        if not exts:
+            self._reply(event, "本轮还没有扩展。")
+            return
+        page_size = max(1, self._int("page_size", 3))
+        total_pages = max(1, (len(exts) + page_size - 1) // page_size)
+        page = min(max(1, page), total_pages)
+        start = (page - 1) * page_size
+        per_max = max(20, self._int("max_chars", 150))
+        lines = [f"【本轮扩展】共 {len(exts)} 条，第 {page}/{total_pages} 页"]
+        for offset, text in enumerate(exts[start:start + page_size], start=start + 1):
+            lines.append(f"{offset}. {display_text(text, per_max)}")
+        if total_pages > 1:
+            nxt = page + 1 if page < total_pages else 1
+            lines.append(f"*输入 /aicontinue list {nxt} 翻页")
+        text = "\n".join(lines)
+        max_total = self._int("max_total_chars", 600)
+        if max_total > 0 and len(text) > max_total:
+            text = text[:max_total].rstrip() + "..."
+        self._reply(event, text)
+
+    async def _handle_ext_rewrite(
+        self, event: AstrMessageEvent, index: int, old: str, new: str
+    ) -> None:
+        """改写当前轮的第 index 条扩展（1 开始；0 表示最新一条）。"""
+        ctx = await self._ext_context(event)
+        if ctx is None:
+            return
+        conv, history, round_no, round_ = ctx
+        async with self._ext_lock:
+            record = self._ext_round_record(
+                conv.cid, round_no, create=True, anchor_text=round_.user_text
+            )
+            version = self._ext_active_version(event, conv.cid, round_, record)
+            entry, exts, paired, _ = self._ext_locate(history, round_, record, version)
+            if not exts:
+                self._reply(event, "[FAIL] 本轮还没有扩展")
+                return
+
+            number = index if index > 0 else len(exts)
+            if number < 1 or number > len(exts):
+                self._reply(event, f"[FAIL] 扩展序号超出范围，可用 1 ~ {len(exts)}")
+                return
+            target = exts[number - 1]
+            if not old:
+                self._reply(event, '[FAIL] 缺少原文本，用法 /rewrite exai [-序号] "旧文本" "新文本"')
+                return
+            if old not in target:
+                self._reply(event, "[FAIL] 未找到匹配的原文，请检查后重试")
+                return
+            if target.count(old) > 1:
+                self._reply(event, "[FAIL] 匹配到多处相同的文本，请提供更多特征文本")
+                return
+
+            updated = target.replace(old, new, 1)
+            history_index = self._ext_paired_index(paired, number - 1)
+            if history_index is not None and 0 <= history_index < len(history):
+                history[history_index] = self._ext_message(updated)
+            exts[number - 1] = updated
+            entry["exts"] = list(exts)
+            record["active"] = version
+            if await self._ext_persist(event, conv, history):
+                self._reply(event, f"[OK] 已修改第 {number} 条扩展")
+
+    def _ext_note_version(
+        self,
+        cid: str,
+        round_no: int,
+        version: int,
+        user_text: str,
+        assistant_text: str,
+    ) -> None:
+        """重写生成新版本后，登记该版本的原始回复（扩展从空开始）。"""
+        record = self._ext_round_record(
+            cid, round_no, create=True, anchor_text=user_text
+        )
+        entry = self._ext_version_entry(record, version, create=True)
+        entry["user"] = self._ext_digest(user_text)
+        entry["base"] = self._ext_digest(assistant_text)
+        entry["exts"] = list(entry.get("exts") or [])
+        record["active"] = int(version)
+        record["updated_at"] = time.time()
+        self._save_ext()
+
+    def _ext_note_external_edit(
+        self, cid: str, history: List[dict], edited_index: int
+    ) -> None:
+        """/rewrite ai 改到的若是扩展消息，同步记录里的文本。"""
+        rounds = build_rounds(
+            history,
+            strip_reminder=self._bool("strip_system_reminder", True),
+        )
+        if not rounds or not rounds[-1].user_texts:
+            return
+        round_no, round_ = len(rounds), rounds[-1]
+        record = self._ext_round_record(cid, round_no, anchor_text=round_.user_text)
+        if record is None:
+            return
+        entry = self._ext_version_entry(record, int(record.get("active") or 0))
+        if entry is None:
+            return
+        entries = self._ext_round_entries(history, round_)
+        # /rewrite ai 改的是最后一条 assistant 消息；它要么是本轮扩展，要么是原始回复
+        if not entries or entries[-1][0] != edited_index:
+            return
+        exts = [str(text) for text in entry.get("exts") or [] if str(text).strip()]
+        if exts and len(entries) > len(exts):
+            exts[-1] = entries[-1][1]
+            entry["exts"] = exts
+        else:
+            entry["base"] = self._ext_digest(entries[-1][1])
+        record["updated_at"] = time.time()
+        self._save_ext()
+
+    def _ext_prepare_version(
+        self, cid: str, history: List[dict], version: int
+    ) -> int:
+        """切换重写版本：把该版本的扩展追加到恢复后的历史，返回追加条数。"""
+        rounds = build_rounds(
+            history,
+            strip_reminder=self._bool("strip_system_reminder", True),
+        )
+        if not rounds or not rounds[-1].user_texts:
+            return 0
+        round_no = len(rounds)
+        record = self._ext_round_record(
+            cid, round_no, create=True, anchor_text=rounds[-1].user_text
+        )
+        entry = self._ext_version_entry(record, version, create=True)
+        exts = [str(text) for text in entry.get("exts") or [] if str(text).strip()]
+        for text in exts:
+            history.append(self._ext_message(text))
+        return len(exts)
+
+    def _ext_commit_version(
+        self, cid: str, history: List[dict], version: int
+    ) -> None:
+        """切换版本成功落库后，更新该版本的校验值与当前版本。"""
+        rounds = build_rounds(
+            history,
+            strip_reminder=self._bool("strip_system_reminder", True),
+        )
+        if not rounds or not rounds[-1].user_texts:
+            return
+        round_no, round_ = len(rounds), rounds[-1]
+        record = self._ext_round_record(
+            cid, round_no, create=True, anchor_text=round_.user_text
+        )
+        entry = self._ext_version_entry(record, version, create=True)
+        entry["user"] = self._ext_digest(round_.user_text)
+        entries = self._ext_round_entries(history, round_)
+        exts = [str(text) for text in entry.get("exts") or [] if str(text).strip()]
+        base_pair = (
+            entries[len(entries) - len(exts) - 1]
+            if len(entries) - len(exts) - 1 >= 0
+            else None
+        )
+        if base_pair is not None:
+            entry["base"] = self._ext_digest(base_pair[1])
+        record["active"] = int(version)
+        record["updated_at"] = time.time()
+        self._save_ext()
+
+    def _ext_copy_for_fork(self, source_cid: str, target_cid: str, upto_round: int) -> None:
+        """把源对话前 upto_round 轮的扩展记录复制到分支。"""
+        data = self._load_ext()
+        source = (data.get("conversations") or {}).get(source_cid)
+        if not source or not isinstance(source.get("rounds"), dict):
+            return
+        copied = {
+            key: json.loads(json.dumps(value, ensure_ascii=False))
+            for key, value in source["rounds"].items()
+            if key.isdigit() and int(key) <= upto_round
+        }
+        if not copied:
+            return
+        target = data["conversations"].setdefault(target_cid, {"rounds": {}})
+        target.setdefault("rounds", {}).update(copied)
+        self._save_ext()
 
     # ------------------------------------------------------------------ 辅助
 
@@ -1983,6 +3061,52 @@ class ConversationEnhance(Star):
             store[key] = stamps
             self._save_quotas()
         logger.info(f"[quota] {command} 已记录：{key} 共 {len(stamps)} 次")
+
+    # ---- 剪切板存储 ----
+
+    def _clipboard_path(self) -> Path:
+        """剪切板数据文件：data/plugin_data/<插件名>/clipboard.json。"""
+        return StarTools.get_data_dir(PLUGIN_NAME) / "clipboard.json"
+
+    def _load_clipboard(self) -> dict:
+        if self._clipboard_data is None:
+            self._clipboard_data = self._read_clipboard()
+        return self._clipboard_data
+
+    def _read_clipboard(self) -> dict:
+        try:
+            with self._clipboard_path().open(encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return {
+                    str(key): str(value)
+                    for key, value in data.items()
+                    if isinstance(value, str)
+                }
+            logger.warning("[clipboard] clipboard.json 不是对象，已忽略")
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.error(f"[clipboard] 读取剪切板失败: {traceback.format_exc()}")
+        return {}
+
+    def _save_clipboard(self) -> bool:
+        try:
+            path = self._clipboard_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(self._load_clipboard(), fh, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+            return True
+        except Exception:
+            logger.error(f"[clipboard] 保存剪切板失败: {traceback.format_exc()}")
+            return False
+
+    def _clipboard_content(self, event: AstrMessageEvent) -> str:
+        """取剪切板内容并剥掉平台内部标记（MSG_ID）。"""
+        content = str(self._load_clipboard().get(self._clipboard_scope(event)) or "")
+        return _MSG_ID_RE.sub("", content).strip()
 
     # ---- 提示词存储 ----
 
